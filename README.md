@@ -45,7 +45,9 @@ Runtime dependencies:
 
 - `ssh3-uid-helper` protocol v2 at `/run/ssh3-helper/helper.sock`. The v2 request
   assigns bytes 22..23 of the v1 reserved field to the observed source port;
-  UID remains the only supplied identity and the daemon derives source IPv6.
+  operations 6/7 explicitly connect to or join an IPv6 multicast group while
+  preserving the same 40-byte request. UID remains the only supplied identity
+  and the daemon derives source IPv6.
   The client was derived from Younes Douici's original
   [`ssh3-uid-helper`](https://github.com/YounesD75/ssh3-uid-helper) work, with
   permission from the rights holder, and carries Apache-2.0 attribution.
@@ -56,8 +58,44 @@ Runtime dependencies:
   provided process ownership text.
 
 The gateway and endpoint must have the canonical IPv6 addresses configured as
-specified by CMXsafe. IPv4, loopback, multicast, link-local, zero/privileged
-mirror ports, unknown protocol versions, and missing helpers are rejected.
+specified by CMXsafe. IPv4, loopback, link-local, zero/privileged mirror ports,
+unknown protocol versions, and missing helpers are rejected. Multicast is
+available only through the explicit protocol-v2 UDP operations: a permitted
+forward may connect from the authenticated endpoint's canonical IPv6 to an
+unscoped IPv6 multicast group, and a permitted reverse forward may obtain a
+reusable socket bound to the exact `group:port` and joined to that group on the
+helper's operator-pinned interface. Each authorized session owns one such
+socket; the kernel performs fanout to sockets joined to the same group/port.
+The exact bind excludes unrelated unicast traffic sent to the same port.
+
+When a client-side `-forward-udp` listens on a multicast group, or a
+`-reverse-udp` delivers to a local multicast group, the client additionally
+requires `-multicast-interface IFACE`. The interface must exist, be up,
+multicast-capable and non-loopback. SSH3 binds the exact group, joins only that
+interface, and closes the membership and all per-source channels with the
+conversation. It never falls back to joining every interface. These
+exceptions do not make a multicast address a canonical identity or relax the
+UID ownership check on returned descriptors.
+
+CMXsafe multicast v1 is deliberately single-direction per `group:port` and
+SSH3 conversation. `-forward-udp` latches that tuple to publish;
+`-reverse-udp` latches it to subscribe. Repeating channels in the same
+direction is allowed, but attempting both directions for the same tuple fails
+closed on both the client and gateway. This prevents a locally delivered
+subscription datagram from being captured and published back into the group.
+Switching direction requires a new conversation (the control-plane mode change
+already requires a restart). A conversation may latch or reserve at most 256
+distinct multicast tuples and may own at most 64 distinct multicast reverse
+listeners; duplicate listeners are rejected. Failed setup attempts roll back
+their direction reservation. Each UDP listener keeps at most 256 source
+channels and expires an idle source after two minutes when new capacity is
+needed.
+
+Library integrations must give `client.Dial` exclusive ownership of the QUIC
+connection. This fork supports one SSH3 conversation per client QUIC
+connection; `Client.Close` closes both the conversation and that transport so
+the gateway can revoke conversation-scoped listeners immediately. Callers must
+not reuse the same `quic.Conn` for another conversation.
 
 Verification for this fork:
 
@@ -372,6 +410,8 @@ Usage of ssh3:
         if set, take a localport/remoteip@remoteport forwarding localhost@localport towards remoteip@remoteport
   -forward-udp string
         if set, take a localport/remoteip@remoteport forwarding localhost@localport towards remoteip@remoteport
+  -multicast-interface string
+        endpoint interface used for local UDP multicast membership and delivery; required for multicast local listeners/targets
   -proxy-jump string
     	if set, performs a proxy jump using the specified remote host as proxy
   -insecure

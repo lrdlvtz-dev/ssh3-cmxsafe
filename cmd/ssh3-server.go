@@ -189,7 +189,15 @@ func forwardUDPInBackground(ctx context.Context, channel ssh3.Channel, conn *net
 }
 
 func forwardTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net.TCPConn) {
+	var pumps sync.WaitGroup
+	pumps.Add(2)
+	stopContextClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		channel.CancelRead()
+		channel.Close()
+	})
 	go func() {
+		defer pumps.Done()
 		defer conn.CloseWrite()
 		for {
 			select {
@@ -230,6 +238,7 @@ func forwardTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net
 	}()
 
 	go func() {
+		defer pumps.Done()
 		defer channel.Close()
 		defer conn.CloseRead()
 		buf := make([]byte, channel.MaxPacketSize())
@@ -263,10 +272,24 @@ func forwardTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net
 			}
 		}
 	}()
+	go func() {
+		pumps.Wait()
+		stopContextClose()
+		_ = conn.Close()
+		channel.Close()
+	}()
 }
 
 func forwardReverseTCPInBackground(ctx context.Context, channel ssh3.Channel, conn *net.TCPConn) {
+	var pumps sync.WaitGroup
+	pumps.Add(2)
+	stopContextClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		channel.CancelRead()
+		channel.Close()
+	})
 	go func() {
+		defer pumps.Done()
 		defer channel.Close()
 		defer conn.CloseRead()
 		buf := make([]byte, channel.MaxPacketSize())
@@ -302,6 +325,7 @@ func forwardReverseTCPInBackground(ctx context.Context, channel ssh3.Channel, co
 	}()
 
 	go func() {
+		defer pumps.Done()
 		defer conn.CloseWrite()
 		for {
 			select {
@@ -340,7 +364,12 @@ func forwardReverseTCPInBackground(ctx context.Context, channel ssh3.Channel, co
 			}
 		}
 	}()
-
+	go func() {
+		pumps.Wait()
+		stopContextClose()
+		_ = conn.Close()
+		channel.Close()
+	}()
 }
 
 func execCmdInBackground(channel ssh3.Channel, openPty *openPty, user *unix_util.User, runningCommand *runningCommand, authAgentSocketPath string) error {
@@ -642,12 +671,27 @@ func handleUDPForwardingChannel(ctx context.Context, user *unix_util.User, conv 
 	if !conv.AuthorizationPolicy().CanOpen(channel.RemoteAddr.IP, channel.RemoteAddr.Port) {
 		return fmt.Errorf("UDP forwarding to %s denied by authenticated identity policy", channel.RemoteAddr)
 	}
+	var directionReservation *ssh3.MulticastDirectionReservation
+	if channel.RemoteAddr.IP.IsMulticast() {
+		var err error
+		directionReservation, err = conv.ReserveMulticastDirection(channel.RemoteAddr, ssh3.MulticastPublish)
+		if err != nil {
+			return err
+		}
+		defer directionReservation.Rollback()
+	}
 	if user.Uid > uint64(^uint32(0)) {
 		return fmt.Errorf("authenticated uid %d exceeds helper protocol", user.Uid)
 	}
 	conn, err := dialIdentityUDP(uint32(user.Uid), channel.SourcePort, channel.RemoteAddr)
 	if err != nil {
 		return err
+	}
+	if directionReservation != nil {
+		if err := directionReservation.Commit(); err != nil {
+			conn.Close()
+			return fmt.Errorf("commit multicast publish direction for %s: %w", channel.RemoteAddr, err)
+		}
 	}
 	forwardUDPInBackground(ctx, channel, conn)
 	return nil
@@ -679,11 +723,28 @@ func handleTCPForwardingChannel(ctx context.Context, user *unix_util.User, conv 
 // write fails: a successful Listen* followed by a failed ack write means
 // the client has timed us out and the listener would otherwise be orphaned
 // on this side.
-func writeReverseSetupAck(channel ssh3.Channel, status byte, reason string) error {
+type reverseSetupChannel interface {
+	WriteData([]byte, ssh3Messages.SSHDataType) (int, error)
+	Close()
+}
+
+func writeReverseSetupAck(channel reverseSetupChannel, status byte, reason string) error {
 	buf := append([]byte{status}, []byte(reason)...)
 	if _, err := channel.WriteData(buf, ssh3Messages.SSH_EXTENDED_DATA_NONE); err != nil {
 		return fmt.Errorf("write reverse-forward setup ack: %w", err)
 	}
+	return nil
+}
+
+// acknowledgeReverseSetup completes the one-message setup exchange. The
+// listener has its own conversation-scoped lifetime; retaining this request
+// channel after a successful acknowledgement would only leak it in the
+// conversation's channel registry.
+func acknowledgeReverseSetup(channel reverseSetupChannel) error {
+	if err := writeReverseSetupAck(channel, ssh3.ReverseSetupAckOK, ""); err != nil {
+		return err
+	}
+	channel.Close()
 	return nil
 }
 
@@ -743,7 +804,7 @@ func handleTCPReverseForwardingChannel(ctx context.Context, user *unix_util.User
 		channel.Close()
 		return err
 	}
-	if ackErr := writeReverseSetupAck(channel, ssh3.ReverseSetupAckOK, ""); ackErr != nil {
+	if ackErr := acknowledgeReverseSetup(channel); ackErr != nil {
 		// We successfully opened the listener but the client is no
 		// longer there to receive our confirmation (e.g. it hit its
 		// own ack timeout).  Closing the listener here prevents a
@@ -773,7 +834,303 @@ func handleTCPReverseForwardingChannel(ctx context.Context, user *unix_util.User
 	return nil
 }
 
-func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User, conv *ssh3.Conversation, ch *ssh3.UDPReverseForwardingChannelImpl) error {
+const (
+	maxUDPReverseSources                        = 256
+	udpReverseSourceIdleTimeout                 = 2 * time.Minute
+	maxMulticastReverseListenersPerConversation = 64
+)
+
+var (
+	errUDPReverseSourceLimit             = errors.New("reverse UDP source limit reached")
+	errUDPReverseForwardingsClosed       = errors.New("reverse UDP forwarding set is closed")
+	errMulticastReverseListenerDuplicate = errors.New("multicast reverse listener already exists in this conversation")
+	errMulticastReverseListenerLimit     = errors.New("multicast reverse listener limit reached")
+)
+
+type multicastReverseListenerRegistry struct {
+	mu      sync.Mutex
+	max     int
+	entries map[string]struct{}
+}
+
+func newMulticastReverseListenerRegistry(max int) *multicastReverseListenerRegistry {
+	return &multicastReverseListenerRegistry{max: max, entries: make(map[string]struct{})}
+}
+
+func (registry *multicastReverseListenerRegistry) reserve(address *net.UDPAddr) (string, error) {
+	if address == nil || !address.IP.IsMulticast() {
+		return "", errors.New("multicast listener reservation requires a multicast address")
+	}
+	key := address.String()
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if _, exists := registry.entries[key]; exists {
+		return "", fmt.Errorf("%w: %s", errMulticastReverseListenerDuplicate, key)
+	}
+	if len(registry.entries) >= registry.max {
+		return "", fmt.Errorf("%w: maximum %d", errMulticastReverseListenerLimit, registry.max)
+	}
+	registry.entries[key] = struct{}{}
+	return key, nil
+}
+
+func (registry *multicastReverseListenerRegistry) release(key string) {
+	if key == "" {
+		return
+	}
+	registry.mu.Lock()
+	delete(registry.entries, key)
+	registry.mu.Unlock()
+}
+
+type reverseUDPPacketConn interface {
+	ReadFromUDP([]byte) (int, *net.UDPAddr, error)
+	WriteToUDP([]byte, *net.UDPAddr) (int, error)
+	Close() error
+}
+
+type reverseUDPDatagramChannel interface {
+	ReceiveDatagram(context.Context) ([]byte, error)
+	SendDatagram([]byte) error
+	Close()
+}
+
+type reverseUDPForwarding struct {
+	channel      reverseUDPDatagramChannel
+	lastActivity time.Time
+	closeOnce    sync.Once
+}
+
+func (forwarding *reverseUDPForwarding) close() {
+	forwarding.closeOnce.Do(forwarding.channel.Close)
+}
+
+// reverseUDPForwardingSet bounds all peer-specific channels owned by one
+// reverse listener. A peer can disappear concurrently with the read loop, so
+// removals are conditional on the exact forwarding instance.
+type reverseUDPForwardingSet struct {
+	mu          sync.Mutex
+	max         int
+	idleTimeout time.Duration
+	closed      bool
+	bySource    map[string]*reverseUDPForwarding
+}
+
+func newReverseUDPForwardingSet(max int) *reverseUDPForwardingSet {
+	return newReverseUDPForwardingSetWithIdleTimeout(max, udpReverseSourceIdleTimeout)
+}
+
+func newReverseUDPForwardingSetWithIdleTimeout(max int, idleTimeout time.Duration) *reverseUDPForwardingSet {
+	return &reverseUDPForwardingSet{
+		max:         max,
+		idleTimeout: idleTimeout,
+		bySource:    make(map[string]*reverseUDPForwarding),
+	}
+}
+
+func (set *reverseUDPForwardingSet) get(source string) (*reverseUDPForwarding, bool) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	forwarding, ok := set.bySource[source]
+	if ok {
+		forwarding.lastActivity = time.Now()
+	}
+	return forwarding, ok
+}
+
+func (set *reverseUDPForwardingSet) touch(source string, expected *reverseUDPForwarding) bool {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	forwarding, ok := set.bySource[source]
+	if !ok || forwarding != expected {
+		return false
+	}
+	forwarding.lastActivity = time.Now()
+	return true
+}
+
+func (set *reverseUDPForwardingSet) expireIdle(now time.Time) {
+	set.mu.Lock()
+	if set.closed || set.idleTimeout <= 0 {
+		set.mu.Unlock()
+		return
+	}
+	expired := make([]*reverseUDPForwarding, 0)
+	for source, forwarding := range set.bySource {
+		if now.Sub(forwarding.lastActivity) >= set.idleTimeout {
+			delete(set.bySource, source)
+			expired = append(expired, forwarding)
+		}
+	}
+	set.mu.Unlock()
+	for _, forwarding := range expired {
+		forwarding.close()
+	}
+}
+
+func (set *reverseUDPForwardingSet) hasCapacity() error {
+	set.expireIdle(time.Now())
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.closed {
+		return errUDPReverseForwardingsClosed
+	}
+	if len(set.bySource) >= set.max {
+		return errUDPReverseSourceLimit
+	}
+	return nil
+}
+
+func (set *reverseUDPForwardingSet) add(source string, channel reverseUDPDatagramChannel) (*reverseUDPForwarding, error) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.closed {
+		return nil, errUDPReverseForwardingsClosed
+	}
+	if forwarding, ok := set.bySource[source]; ok {
+		return forwarding, nil
+	}
+	if len(set.bySource) >= set.max {
+		return nil, errUDPReverseSourceLimit
+	}
+	forwarding := &reverseUDPForwarding{channel: channel, lastActivity: time.Now()}
+	set.bySource[source] = forwarding
+	return forwarding, nil
+}
+
+func (set *reverseUDPForwardingSet) remove(source string, expected *reverseUDPForwarding) {
+	set.mu.Lock()
+	forwarding, ok := set.bySource[source]
+	if ok && forwarding == expected {
+		delete(set.bySource, source)
+	} else {
+		forwarding = nil
+	}
+	set.mu.Unlock()
+	if forwarding != nil {
+		forwarding.close()
+	}
+}
+
+func (set *reverseUDPForwardingSet) closeAll() {
+	set.mu.Lock()
+	set.closed = true
+	forwardings := make([]*reverseUDPForwarding, 0, len(set.bySource))
+	for source, forwarding := range set.bySource {
+		forwardings = append(forwardings, forwarding)
+		delete(set.bySource, source)
+	}
+	set.mu.Unlock()
+	for _, forwarding := range forwardings {
+		forwarding.close()
+	}
+}
+
+// serveUDPReverseListener owns conn, every peer-specific SSH3 channel and all
+// of their goroutines for exactly the lifetime of ctx (or until the socket
+// fails). This is especially important for multicast joins: closing conn is
+// what removes the kernel membership when an authenticated session ends.
+func serveUDPReverseListener(
+	ctx context.Context,
+	localAddr *net.UDPAddr,
+	conn reverseUDPPacketConn,
+	openChannel func(*net.UDPAddr) (reverseUDPDatagramChannel, error),
+) {
+	runCtx, cancel := context.WithCancel(ctx)
+	forwardings := newReverseUDPForwardingSet(maxUDPReverseSources)
+	var goroutines sync.WaitGroup
+	var closeOnce sync.Once
+	closeConn := func() {
+		closeOnce.Do(func() { _ = conn.Close() })
+	}
+	stopContextClose := context.AfterFunc(runCtx, closeConn)
+	defer func() {
+		cancel()
+		stopContextClose()
+		closeConn()
+		forwardings.closeAll()
+		goroutines.Wait()
+	}()
+
+	buf := make([]byte, 1500)
+	for {
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				log.Error().Msgf("could not read on reverse UDP socket %s: %s", localAddr, err)
+			}
+			return
+		}
+		if addr.IP.To4() != nil || addr.IP.To16() == nil || addr.Port == 0 {
+			log.Error().Msgf("CMXsafe reverse UDP requires an observed IPv6 peer tuple, got %v", addr)
+			continue
+		}
+
+		// Do not retain memory owned by the net package beyond this iteration.
+		peer := &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
+		source := peer.String()
+		forwarding, ok := forwardings.get(source)
+		if !ok {
+			if err := forwardings.hasCapacity(); err != nil {
+				if errors.Is(err, errUDPReverseSourceLimit) {
+					log.Warn().Int("max_sources", maxUDPReverseSources).
+						Msgf("dropping datagram from new reverse UDP source %s", source)
+					continue
+				}
+				return
+			}
+
+			channel, err := openChannel(peer)
+			if err != nil {
+				log.Error().Msgf("could not open new UDP reverse forwarding channel: %s", err)
+				return
+			}
+			forwarding, err = forwardings.add(source, channel)
+			if err != nil {
+				channel.Close()
+				if errors.Is(err, errUDPReverseSourceLimit) {
+					continue
+				}
+				return
+			}
+
+			goroutines.Add(1)
+			go func(source string, peer *net.UDPAddr, forwarding *reverseUDPForwarding) {
+				defer goroutines.Done()
+				defer forwardings.remove(source, forwarding)
+				for {
+					dgram, err := forwarding.channel.ReceiveDatagram(runCtx)
+					if err != nil {
+						if runCtx.Err() == nil {
+							log.Error().Msgf("could not receive datagram on reverse UDP channel: %s", err)
+						}
+						return
+					}
+					if !forwardings.touch(source, forwarding) {
+						return
+					}
+					if _, err := conn.WriteToUDP(dgram, peer); err != nil {
+						if runCtx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+							log.Error().Msgf("could not write datagram on reverse UDP socket: %s", err)
+						}
+						return
+					}
+				}
+			}(source, peer, forwarding)
+		}
+
+		if err := forwarding.channel.SendDatagram(buf[:n]); err != nil {
+			if dropOversizedDatagram(err) {
+				continue
+			}
+			forwardings.remove(source, forwarding)
+			log.Error().Msgf("could not send reverse UDP datagram: %s", err)
+			return
+		}
+	}
+}
+
+func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User, conv *ssh3.Conversation, multicastListeners *multicastReverseListenerRegistry, ch *ssh3.UDPReverseForwardingChannelImpl) error {
 	if !conv.AuthorizationPolicy().CanListen(ch.LocalAddr.IP, ch.LocalAddr.Port) {
 		err := fmt.Errorf("reverse UDP listener %s denied by authenticated identity policy", ch.LocalAddr)
 		_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, err.Error())
@@ -783,14 +1140,44 @@ func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User
 	if user.Uid > uint64(^uint32(0)) {
 		return fmt.Errorf("authenticated uid %d exceeds helper protocol", user.Uid)
 	}
-	conn, err := bindIdentityUDP(uint32(user.Uid), ch.LocalAddr)
+	var multicastReservation string
+	var directionReservation *ssh3.MulticastDirectionReservation
+	if ch.LocalAddr != nil && ch.LocalAddr.IP.IsMulticast() {
+		var err error
+		directionReservation, err = conv.ReserveMulticastDirection(ch.LocalAddr, ssh3.MulticastSubscribe)
+		if err != nil {
+			_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, err.Error())
+			ch.Close()
+			return err
+		}
+		defer directionReservation.Rollback()
+		multicastReservation, err = multicastListeners.reserve(ch.LocalAddr)
+		if err != nil {
+			_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, err.Error())
+			ch.Close()
+			return err
+		}
+	}
+	reservationOwnedByHandler := multicastReservation != ""
+	defer func() {
+		if reservationOwnedByHandler {
+			multicastListeners.release(multicastReservation)
+		}
+	}()
+	var conn *net.UDPConn
+	var err error
+	if ch.LocalAddr != nil && ch.LocalAddr.IP.IsMulticast() {
+		conn, err = bindIdentityUDPMulticast(uint32(user.Uid), ch.LocalAddr)
+	} else {
+		conn, err = bindIdentityUDP(uint32(user.Uid), ch.LocalAddr)
+	}
 	if err != nil {
 		log.Error().Msgf("could not listen on UDP %s: %s", ch.LocalAddr, err)
 		_ = writeReverseSetupAck(ch, ssh3.ReverseSetupAckFail, fmt.Sprintf("listen udp %s: %s", ch.LocalAddr, err))
 		ch.Close()
 		return err
 	}
-	if ackErr := writeReverseSetupAck(ch, ssh3.ReverseSetupAckOK, ""); ackErr != nil {
+	if ackErr := acknowledgeReverseSetup(ch); ackErr != nil {
 		// See handleTCPReverseForwardingChannel for the rationale: a
 		// successful Listen followed by a failed ack write must not
 		// leave the listener bound on this side.
@@ -799,53 +1186,20 @@ func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User
 		ch.Close()
 		return ackErr
 	}
-	forwardings := make(map[string]ssh3.Channel)
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, addr, err := conn.ReadFromUDP(buf)
-			if err != nil {
-				log.Error().Msgf("could not read on UDP socket: %s", err)
-				return
-			}
-			channel, ok := forwardings[addr.String()]
-			if !ok {
-				if addr.IP.To4() != nil || addr.IP.To16() == nil || addr.Port == 0 {
-					log.Error().Msgf("CMXsafe reverse UDP requires an observed IPv6 peer tuple, got %v", addr)
-					continue
-				}
-				channel, err = conv.OpenUDPReverseForwardingChannel(30000, 10, ch.LocalAddr, addr)
-				if err != nil {
-					log.Error().Msgf("could not open new UDP reverse forwarding channel: %s", err)
-					return
-				}
-				forwardings[addr.String()] = channel
-				go func() {
-					for {
-						dgram, err := channel.ReceiveDatagram(ctx)
-						if err != nil {
-							log.Error().Msgf("could not receive datagram on channel: %s", err)
-							return
-						}
-						_, err = conn.WriteToUDP(dgram, addr)
-						if err != nil {
-							log.Error().Msgf("could not write datagram on socket: %s", err)
-							return
-						}
-					}
-				}()
-			}
-
-			err = channel.SendDatagram(buf[:n])
-			if err != nil {
-				if dropOversizedDatagram(err) {
-					continue
-				}
-				log.Error().Msgf("could not send datagram: %s", err)
-				return
-			}
+	if directionReservation != nil {
+		if err := directionReservation.Commit(); err != nil {
+			conn.Close()
+			ch.Close()
+			return fmt.Errorf("commit multicast subscribe direction for %s: %w", ch.LocalAddr, err)
 		}
+	}
+	go func() {
+		defer multicastListeners.release(multicastReservation)
+		serveUDPReverseListener(ctx, ch.LocalAddr, conn, func(addr *net.UDPAddr) (reverseUDPDatagramChannel, error) {
+			return conv.OpenUDPReverseForwardingChannel(30000, 10, ch.LocalAddr, addr)
+		})
 	}()
+	reservationOwnedByHandler = false
 	return nil
 }
 
@@ -1187,6 +1541,7 @@ func ServerMain() int {
 			return err
 		}
 		defer finishSessionHooks()
+		multicastListeners := newMulticastReverseListenerRegistry(maxMulticastReverseListenersPerConversation)
 		for {
 			channel, err := conv.AcceptChannel(conv.Context())
 			if err != nil {
@@ -1209,7 +1564,7 @@ func ServerMain() int {
 					log.Error().Err(err).Uint64("channel_id", uint64(c.ChannelID())).Msg("handle reverse TCP forwarding channel")
 				}
 			case *ssh3.UDPReverseForwardingChannelImpl:
-				if err := handleUDPReverseForwardingChannel(conv.Context(), authenticatedUser, conv, c); err != nil {
+				if err := handleUDPReverseForwardingChannel(conv.Context(), authenticatedUser, conv, multicastListeners, c); err != nil {
 					log.Error().Err(err).Uint64("channel_id", uint64(c.ChannelID())).Msg("handle reverse UDP forwarding channel")
 				}
 			default:

@@ -38,11 +38,13 @@ const (
 	helperTimeout        = 6 * time.Second
 	helperMinServicePort = 1024
 
-	helperOpTCP       = uint16(1)
-	helperOpUDP       = uint16(2)
-	helperOpListenTCP = uint16(3)
-	helperOpBindUDP   = uint16(4)
-	helperOpAcceptTCP = uint16(5)
+	helperOpTCP                 = uint16(1)
+	helperOpUDP                 = uint16(2)
+	helperOpListenTCP           = uint16(3)
+	helperOpBindUDP             = uint16(4)
+	helperOpAcceptTCP           = uint16(5)
+	helperOpConnectUDPMulticast = uint16(6)
+	helperOpJoinUDPMulticast    = uint16(7)
 )
 
 var (
@@ -125,6 +127,28 @@ func randomRequestID() (uint64, error) {
 	return binary.BigEndian.Uint64(bytes[:]), nil
 }
 
+func validateHelperMulticastIPv6(ip net.IP) (net.IP, error) {
+	ipv6 := ip.To16()
+	if ipv6 == nil || ip.To4() != nil {
+		return nil, errors.New("CMXsafe multicast helper accepts IPv6 groups only")
+	}
+	if !ip.IsMulticast() {
+		return nil, errors.New("CMXsafe multicast helper requires a multicast group")
+	}
+	// Keep the dataplane to the scopes assigned by RFC 4291. In particular,
+	// interface-local/link-local groups need caller-controlled zone data (which
+	// the helper protocol deliberately does not carry), while the remaining
+	// unassigned/reserved scope values must fail closed rather than acquire
+	// meaning after a future standards change.
+	scope := ipv6[1] & 0x0f
+	switch scope {
+	case 3, 4, 5, 8, 14: // realm, admin, site, organization, global
+		return ipv6, nil
+	default:
+		return nil, fmt.Errorf("CMXsafe multicast helper rejects IPv6 multicast scope %d", scope)
+	}
+}
+
 func buildHelperRequest(uid uint32, network string, sourcePort uint16, destination *net.UDPAddr) ([]byte, uint64, int, error) {
 	if sourcePort < helperMinServicePort {
 		return nil, 0, 0, fmt.Errorf("identity source port must be between %d and 65535", helperMinServicePort)
@@ -136,18 +160,29 @@ func buildHelperRequest(uid uint32, network string, sourcePort uint16, destinati
 	if ip == nil || destination.IP.To4() != nil {
 		return nil, 0, 0, errors.New("CMXsafe helper accepts IPv6 destinations only")
 	}
-	if destination.IP.IsUnspecified() || destination.IP.IsLoopback() ||
-		destination.IP.IsMulticast() || destination.IP.IsLinkLocalUnicast() {
+	if destination.IP.IsUnspecified() || destination.IP.IsLoopback() || destination.IP.IsLinkLocalUnicast() {
 		return nil, 0, 0, errors.New("CMXsafe helper rejects reserved IPv6 destinations")
+	}
+	isMulticast := destination.IP.IsMulticast()
+	if isMulticast {
+		if _, err := validateHelperMulticastIPv6(destination.IP); err != nil {
+			return nil, 0, 0, err
+		}
 	}
 	var operation uint16
 	var socketType int
 	switch network {
 	case "tcp6":
+		if isMulticast {
+			return nil, 0, 0, errors.New("TCP forwarding cannot target a multicast group")
+		}
 		operation = helperOpTCP
 		socketType = unix.SOCK_STREAM
 	case "udp6":
 		operation = helperOpUDP
+		if isMulticast {
+			operation = helperOpConnectUDPMulticast
+		}
 		socketType = unix.SOCK_DGRAM
 	default:
 		return nil, 0, 0, fmt.Errorf("unsupported helper network %q", network)
@@ -168,6 +203,39 @@ func buildHelperRequest(uid uint32, network string, sourcePort uint16, destinati
 	binary.BigEndian.PutUint16(request[22:24], sourcePort)
 	copy(request[24:40], ip)
 	return request, requestID, socketType, nil
+}
+
+func buildHelperMulticastJoinRequest(uid uint32, group *net.UDPAddr) ([]byte, uint64, int, error) {
+	if group == nil || group.Port < helperMinServicePort || group.Port > 65535 || group.Zone != "" {
+		return nil, 0, 0, fmt.Errorf("multicast service must be an unscoped IPv6 group on a port between %d and 65535", helperMinServicePort)
+	}
+	ip, err := validateHelperMulticastIPv6(group.IP)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	requestID, err := randomRequestID()
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("generate request id: %w", err)
+	}
+	request := make([]byte, helperRequestSize)
+	binary.BigEndian.PutUint32(request[0:4], helperMagic)
+	binary.BigEndian.PutUint16(request[4:6], helperVersion)
+	binary.BigEndian.PutUint16(request[6:8], helperOpJoinUDPMulticast)
+	binary.BigEndian.PutUint64(request[8:16], requestID)
+	binary.BigEndian.PutUint32(request[16:20], uid)
+	binary.BigEndian.PutUint16(request[20:22], uint16(group.Port))
+	// Source port remains zero for JOIN_UDP_MULTICAST. The destination field
+	// carries the group while the helper chooses the eligible interfaces.
+	copy(request[24:40], ip)
+	return request, requestID, unix.SOCK_DGRAM, nil
+}
+
+func validateHelperMulticastBoundAddress(local, requested *net.UDPAddr) error {
+	if local == nil || requested == nil || local.IP.To4() != nil || local.IP.To16() == nil ||
+		!local.IP.Equal(requested.IP) || local.Port != requested.Port {
+		return fmt.Errorf("helper multicast UDP bind mismatch: got %v, want [%s]:%d", local, requested.IP, requested.Port)
+	}
+	return nil
 }
 
 func buildHelperServiceRequest(uid uint32, network string, port int) ([]byte, uint64, int, error) {
@@ -637,6 +705,54 @@ func bindIdentityUDP(uid uint32, requested *net.UDPAddr) (*net.UDPConn, error) {
 	if !local.IP.Equal(source) || local.Port != port {
 		udp.Close()
 		return nil, fmt.Errorf("helper UDP bind mismatch: got %s, want [%s]:%d", local, source, port)
+	}
+	return udp, nil
+}
+
+// bindIdentityUDPMulticast obtains one reusable socket for this authenticated
+// session, bound to the exact group and port and joined by the helper. The
+// exact bind excludes unrelated unicast traffic sent to the same UDP port.
+// Every authorized session gets its own socket; the kernel, not SSH3, fans a
+// multicast datagram out to all sockets joined to the same group and port.
+func bindIdentityUDPMulticast(uid uint32, requested *net.UDPAddr) (*net.UDPConn, error) {
+	if _, err := canonicalIPv6ForUID(uid); err != nil {
+		return nil, err
+	}
+	request, requestID, _, err := buildHelperMulticastJoinRequest(uid, requested)
+	if err != nil {
+		return nil, err
+	}
+	receivedFD, err := exchangeHelperRequest(request, requestID, -1)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyReceivedFDUID(receivedFD, uid); err != nil {
+		unix.Close(receivedFD)
+		return nil, err
+	}
+	file := os.NewFile(uintptr(receivedFD), "cmxsafe-identity-udp-multicast")
+	if file == nil {
+		unix.Close(receivedFD)
+		return nil, errors.New("wrap helper multicast UDP descriptor")
+	}
+	defer file.Close()
+	packet, err := net.FilePacketConn(file)
+	if err != nil {
+		return nil, fmt.Errorf("convert helper multicast UDP descriptor: %w", err)
+	}
+	udp, ok := packet.(*net.UDPConn)
+	if !ok {
+		packet.Close()
+		return nil, fmt.Errorf("helper returned %T for multicast UDP service", packet)
+	}
+	local, ok := udp.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		udp.Close()
+		return nil, fmt.Errorf("helper multicast UDP bind mismatch: got %v, want [%s]:%d", udp.LocalAddr(), requested.IP, requested.Port)
+	}
+	if err := validateHelperMulticastBoundAddress(local, requested); err != nil {
+		udp.Close()
+		return nil, err
 	}
 	return udp, nil
 }
